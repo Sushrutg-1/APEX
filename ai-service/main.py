@@ -1,11 +1,13 @@
 import asyncio
 import hmac
+import importlib
 import io
 import logging
 import os
 import threading
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -35,6 +37,139 @@ tracker_states = {}
 tracker_lock = threading.Lock()
 model = None
 model_ready = False
+
+
+@dataclass(frozen=True)
+class InferenceDevice:
+    device: object
+    name: str
+    gpu_type: str
+    acceleration_enabled: bool
+    use_half: bool
+    reason: str
+
+
+def _probe_device(device: object) -> None:
+    with torch.inference_mode():
+        torch.zeros(1, device=device).sum().item()
+
+
+def _get_directml_device() -> tuple[object, str] | None:
+    try:
+        directml = importlib.import_module("torch_directml")
+        device = directml.device()
+        name = "DirectML-compatible GPU"
+        get_name = getattr(directml, "device_name", None)
+        if callable(get_name):
+            try:
+                detected_name = get_name(device)
+            except TypeError:
+                detected_name = get_name()
+            if detected_name:
+                name = str(detected_name)
+        _probe_device(device)
+        return device, name
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
+        logger.info("DirectML GPU unavailable: %s", error)
+        return None
+
+
+def select_inference_device() -> InferenceDevice:
+    configured_device = os.getenv("YOLO_DEVICE", "").strip()
+    if configured_device:
+        if configured_device.lower() == "cpu":
+            return InferenceDevice(
+                "cpu", "CPU", "CPU", False, False, "YOLO_DEVICE is set to cpu"
+            )
+        try:
+            device = torch.device(configured_device)
+            _probe_device(device)
+            is_cuda = device.type == "cuda"
+            name = (
+                torch.cuda.get_device_name(device)
+                if is_cuda
+                else str(device)
+            )
+            return InferenceDevice(
+                device,
+                name,
+                "Dedicated" if is_cuda else "Integrated",
+                is_cuda,
+                is_cuda,
+                "YOLO_DEVICE override",
+            )
+        except (RuntimeError, ValueError, TypeError) as error:
+            logger.warning(
+                "Configured YOLO_DEVICE=%s is unavailable; using automatic detection: %s",
+                configured_device,
+                error,
+            )
+
+    if torch.cuda.is_available():
+        try:
+            device = torch.device("cuda:0")
+            _probe_device(device)
+            return InferenceDevice(
+                device,
+                torch.cuda.get_device_name(device),
+                "Dedicated",
+                True,
+                True,
+                "CUDA is available",
+            )
+        except (RuntimeError, OSError, ValueError) as error:
+            logger.warning("CUDA initialization failed; trying another backend: %s", error)
+
+    xpu = getattr(torch, "xpu", None)
+    if xpu is not None:
+        try:
+            if xpu.is_available():
+                device = torch.device("xpu:0")
+                _probe_device(device)
+                return InferenceDevice(
+                    device,
+                    xpu.get_device_name(device),
+                    "Integrated",
+                    True,
+                    False,
+                    "PyTorch XPU backend is available",
+                )
+        except (RuntimeError, OSError, ValueError) as error:
+            logger.info("PyTorch XPU GPU unavailable: %s", error)
+
+    directml_device = _get_directml_device()
+    if directml_device is not None:
+        device, name = directml_device
+        return InferenceDevice(
+            device,
+            name,
+            "Integrated",
+            True,
+            False,
+            "torch-directml backend is available",
+        )
+
+    return InferenceDevice(
+        "cpu",
+        "CPU",
+        "CPU",
+        False,
+        False,
+        "No supported CUDA, XPU, or DirectML GPU backend is available",
+    )
+
+
+def log_inference_device(selected: InferenceDevice) -> None:
+    logger.info(
+        "Hardware detection: detectedGpu=%s gpuType=%s selectedDevice=%s "
+        "gpuAcceleration=%s fp16=%s reason=%s",
+        selected.name,
+        selected.gpu_type,
+        selected.device,
+        selected.acceleration_enabled,
+        selected.use_half,
+        selected.reason,
+    )
 
 
 def create_tracker() -> BYTETracker:
@@ -117,13 +252,6 @@ def get_image_size() -> int:
     return configured_size
 
 
-def get_inference_device() -> str:
-    configured_device = os.getenv("YOLO_DEVICE", "").strip()
-    if configured_device:
-        return configured_device
-    return "cuda:0" if torch.cuda.is_available() else "cpu"
-
-
 def get_person_confidence() -> float:
     configured_threshold = float(os.getenv("PERSON_CONFIDENCE_THRESHOLD", "0.35"))
     if configured_threshold < 0 or configured_threshold > 1:
@@ -135,22 +263,27 @@ def load_model(model_path: Path) -> YOLO:
     return YOLO(str(model_path))
 
 
-def warmup_model(model: YOLO, device: str, image_size: int) -> None:
+def warmup_model(
+    model: YOLO, device: object, image_size: int, use_half: bool
+) -> None:
     model.predict(
         source=Image.new("RGB", (640, 640)),
         conf=0.5,
         max_det=1,
         imgsz=image_size,
         device=device,
+        half=use_half,
         verbose=False,
     )
 
 
-def execute_warmup(model: YOLO, device: str, image_size: int) -> None:
+def execute_warmup(
+    model: YOLO, device: object, image_size: int, use_half: bool
+) -> None:
     started_at = time.perf_counter()
     logger.info("YOLO warmup execution started device=%s", device)
     try:
-        warmup_model(model, device, image_size)
+        warmup_model(model, device, image_size, use_half)
     except Exception:
         logger.exception("YOLO warmup execution failed")
         raise
@@ -187,12 +320,35 @@ async def initialize_model(app: FastAPI, model_path: Path) -> None:
                 loaded_model,
                 app.state.device,
                 app.state.image_size,
+                app.state.use_half,
             )
         except Exception:
-            logger.exception(
-                "YOLO warmup failed; continuing with the loaded model"
-            )
-        logger.info("YOLO warmup wait finished")
+            if app.state.device != "cpu" and app.state.acceleration_enabled:
+                logger.exception(
+                    "GPU warmup failed; retrying the loaded model on CPU"
+                )
+                app.state.device = "cpu"
+                app.state.use_half = False
+                app.state.acceleration_enabled = False
+                app.state.gpu_type = "CPU"
+                app.state.device_reason = "GPU initialization failed; CPU fallback selected"
+                logger.info(
+                    "Hardware selection updated: detectedGpu=%s gpuType=CPU "
+                    "selectedDevice=cpu gpuAcceleration=False fp16=False reason=%s",
+                    app.state.gpu_name,
+                    app.state.device_reason,
+                )
+                await run_in_threadpool(
+                    execute_warmup,
+                    loaded_model,
+                    "cpu",
+                    app.state.image_size,
+                    False,
+                )
+                logger.info("GPU initialization fallback to CPU completed")
+            else:
+                logger.exception("YOLO warmup failed; continuing with the loaded model")
+        logger.info("YOLO warmup wait finished device=%s", app.state.device)
         logger.info("YOLO readiness state updating: ready=True")
         model_ready = True
         app.state.inference_ready = True
@@ -232,7 +388,14 @@ async def lifespan(app: FastAPI):
     model_ready = False
     app.state.model = None
     app.state.inference_ready = False
-    app.state.device = get_inference_device()
+    selected_device = select_inference_device()
+    log_inference_device(selected_device)
+    app.state.device = selected_device.device
+    app.state.gpu_name = selected_device.name
+    app.state.gpu_type = selected_device.gpu_type
+    app.state.acceleration_enabled = selected_device.acceleration_enabled
+    app.state.use_half = selected_device.use_half
+    app.state.device_reason = selected_device.reason
     app.state.image_size = get_image_size()
     app.state.person_confidence = get_person_confidence()
     logger.info("Scheduling YOLO model initialization after startup")
@@ -293,9 +456,10 @@ def get_detections(
     model: YOLO,
     image: Image.Image,
     confidence: float,
-    device: str,
+    device: object,
     image_size: int,
     person_confidence: float,
+    use_half: bool,
 ) -> tuple[list[dict], float]:
     started_at = time.perf_counter()
     with torch.inference_mode():
@@ -305,6 +469,7 @@ def get_detections(
             max_det=MAX_DETECTIONS,
             imgsz=image_size,
             device=device,
+            half=use_half,
             verbose=False,
         )
     inference_ms = (time.perf_counter() - started_at) * 1000
@@ -433,6 +598,7 @@ async def detect(
             app.state.device,
             app.state.image_size,
             app.state.person_confidence,
+            app.state.use_half,
         )
         tracking_started_at = time.perf_counter()
         detections = await run_in_threadpool(
